@@ -19,8 +19,13 @@ updater waits for the caller to disappear, runs the installer-native
 upgrade command (uv receipt -> `uv tool upgrade`, pipx metadata ->
 `pipx upgrade`, else the environment's own pip, else `uv pip`), verifies
 the installed version actually advanced, and re-executes the original
-command with its arguments. Any failure prints the manual command and
-leaves the old installation untouched.
+command with its arguments.
+
+Every failure still relaunches the original command with whatever
+version is installed: a launcher that exited for the update must never
+leave the user with a closed terminal and no app. The next launch
+retries the update; a failed upgrade always prints the manual command
+and leaves the old installation untouched.
 
 Skipped automatically: repository checkouts and editable installs
 (detected by walking up from the caller's file), ephemeral `uvx` /
@@ -370,8 +375,31 @@ def _relaunch(argv: list[str]) -> None:
     os.execv(argv[0], argv)
 
 
+def _fallback_relaunch(relaunch: list[str], package: str) -> int:
+    """Relaunch the installed version after a failed upgrade attempt.
+
+    A launcher that exited for the update must never leave the user with
+    a closed terminal and no app: whatever version is installed runs,
+    and the next launch retries the update. Returns the updater exit
+    code when the relaunch itself fails.
+    """
+    print("  + Relaunching the installed version.", flush=True)
+    try:
+        _relaunch(relaunch)
+        return 0
+    except OSError as exc:
+        print(f"  ! Could not relaunch: {exc}", flush=True)
+        print(f"    Update manually with: pip install --upgrade {package}", flush=True)
+        return 1
+
+
 def _updater_main(argv: list[str]) -> int:
-    """Updater entry point: wait for the parent, upgrade, verify, relaunch."""
+    """Updater entry point: wait for the parent, upgrade, verify, relaunch.
+
+    Every failure path still relaunches the installed version: a launcher
+    that exited for the update never leaves the user with a closed
+    terminal and no app. The next launch retries the update.
+    """
     try:
         payload = json.loads(argv[1])
         pid = int(payload["pid"])
@@ -389,24 +417,28 @@ def _updater_main(argv: list[str]) -> int:
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"  ! The update could not run: {exc}", flush=True)
         print(f"    Update manually with: pip install --upgrade {package}", flush=True)
-        return 1
+        return _fallback_relaunch(relaunch, package)
+    installed = _installed_version(package)
     if completed.returncode != 0:
         print(
             f"  ! The update command failed (exit {completed.returncode}).", flush=True
         )
         print(f"    Update manually with: pip install --upgrade {package}", flush=True)
-        return 1
-    installed = _installed_version(package)
+        return _fallback_relaunch(relaunch, package)
     if not installed or not _is_newer(installed, previous):
         print(
             f"  ! The update did not land (still"
-            f" {installed or 'unknown'}); not relaunching.",
+            f" {installed or 'unknown'}); relaunching the current version.",
             flush=True,
         )
-        return 1
+        return _fallback_relaunch(relaunch, package)
     print(f"  + Updated to {installed}; relaunching.\n", flush=True)
-    _relaunch(relaunch)
-    return 0
+    try:
+        _relaunch(relaunch)
+        return 0
+    except OSError as exc:
+        print(f"  ! Could not relaunch the updated version: {exc}", flush=True)
+        return 1
 
 
 if __name__ == "__main__":
